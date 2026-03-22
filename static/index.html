@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bifolia</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/htmx.min.js"></script>
+</head>
+<body>
+<aside id="sidebar" hx-get="/api/scans" hx-trigger="load" hx-swap="innerHTML">
+</aside>
+<main id="main-view">
+<p class="placeholder">Select a scan to view</p>
+</main>
+<script>
+// Single global view state — replaced on each scan switch.
+var BF = null;
+
+// Global listeners registered once, delegate to BF.
+document.addEventListener('mousemove', function(e) { if (BF) BF.onmove(e); });
+document.addEventListener('mouseup', function(e) { if (BF) BF.onup(e); });
+window.addEventListener('resize', function() { if (BF) BF.render(); });
+
+// Init after htmx swaps in scan view
+document.body.addEventListener('htmx:afterSettle', function(e) {
+  if (document.getElementById('scan-viewer')) {
+    // Highlight active thumb
+    document.querySelectorAll('.thumb').forEach(function(el) { el.classList.remove('active'); });
+    var scanId = document.getElementById('scan-viewer').dataset.scanId;
+    var activeEl = document.querySelector('[hx-get="/api/scan/' + scanId + '"]');
+    if (activeEl) activeEl.classList.add('active');
+    initCropView();
+  }
+});
+
+function initCropView() {
+  var v = document.getElementById('scan-viewer');
+  if (!v) return;
+  var img = document.getElementById('scan-img');
+  var container = document.getElementById('scan-container');
+  var borderEl = document.getElementById('content-border');
+  var splitEl = document.getElementById('split-line');
+  var dimT = document.getElementById('dim-top');
+  var dimB = document.getElementById('dim-bottom');
+  var dimL = document.getElementById('dim-left');
+  var dimR = document.getElementById('dim-right');
+
+  var imgW = +v.dataset.imgWidth;
+  var imgH = +v.dataset.imgHeight;
+  var scanId = v.dataset.scanId;
+  var splitX = +v.dataset.splitX;
+  var C = { x: +v.dataset.contentX, y: +v.dataset.contentY,
+            w: +v.dataset.contentW, h: +v.dataset.contentH };
+
+  var drag = null, ds = {};
+  var splitDrag = false, splitDS = {};
+  var E = 12;
+
+  function sc() {
+    var r = img.getBoundingClientRect();
+    var cr = container.getBoundingClientRect();
+    return { sx: r.width/imgW, sy: r.height/imgH,
+             ox: r.left-cr.left, oy: r.top-cr.top };
+  }
+
+  function render() {
+    var s = sc();
+    var cx = s.ox + C.x*s.sx, cy = s.oy + C.y*s.sy;
+    var cw = C.w*s.sx, ch = C.h*s.sy;
+    var iw = imgW*s.sx, ih = imgH*s.sy;
+
+    borderEl.style.cssText = 'left:'+cx+'px;top:'+cy+'px;width:'+cw+'px;height:'+ch+'px;';
+    dimT.style.cssText = 'left:'+s.ox+'px;top:'+s.oy+'px;width:'+iw+'px;height:'+(cy-s.oy)+'px;';
+    dimB.style.cssText = 'left:'+s.ox+'px;top:'+(cy+ch)+'px;width:'+iw+'px;height:'+(s.oy+ih-cy-ch)+'px;';
+    dimL.style.cssText = 'left:'+s.ox+'px;top:'+cy+'px;width:'+(cx-s.ox)+'px;height:'+ch+'px;';
+    dimR.style.cssText = 'left:'+(cx+cw)+'px;top:'+cy+'px;width:'+(s.ox+iw-cx-cw)+'px;height:'+ch+'px;';
+
+    splitEl.style.left = (s.ox + splitX*s.sx) + 'px';
+    splitEl.style.top = cy + 'px';
+    splitEl.style.height = ch + 'px';
+  }
+
+  function onmove(e) {
+    if (!drag && !splitDrag) {
+      var s = sc();
+      var cx = s.ox+C.x*s.sx, cy = s.oy+C.y*s.sy, cw = C.w*s.sx, ch = C.h*s.sy;
+      var cr = container.getBoundingClientRect();
+      var mx = e.clientX-cr.left, my = e.clientY-cr.top;
+      var inH = my>=cy-E && my<=cy+ch+E, inW = mx>=cx-E && mx<=cx+cw+E;
+      if (inH && (Math.abs(mx-cx)<E || Math.abs(mx-(cx+cw))<E))
+        container.style.cursor = 'ew-resize';
+      else if (inW && (Math.abs(my-cy)<E || Math.abs(my-(cy+ch))<E))
+        container.style.cursor = 'ns-resize';
+      else
+        container.style.cursor = '';
+      return;
+    }
+    if (splitDrag) {
+      var s = sc();
+      splitX = Math.max(0, Math.min(imgW, Math.round(splitDS.x + (e.clientX-splitDS.mx)/s.sx)));
+      render();
+      return;
+    }
+    if (drag) {
+      var s = sc();
+      var dx = (e.clientX-ds.mx)/s.sx, dy = (e.clientY-ds.my)/s.sy;
+      if (drag==='top')    { C.y = Math.max(0,Math.round(ds.C.y+dy)); C.h = ds.C.h+(ds.C.y-C.y); }
+      if (drag==='bottom') { C.h = Math.min(imgH-ds.C.y, Math.round(ds.C.h+dy)); }
+      if (drag==='left')   { C.x = Math.max(0,Math.round(ds.C.x+dx)); C.w = ds.C.w+(ds.C.x-C.x); }
+      if (drag==='right')  { C.w = Math.min(imgW-ds.C.x, Math.round(ds.C.w+dx)); }
+      if (C.w<100) C.w=100;
+      if (C.h<100) C.h=100;
+      render();
+    }
+  }
+
+  function onup() {
+    if (drag) { drag=null; saveContent(); }
+    if (splitDrag) { splitDrag=false; saveSplit(); }
+  }
+
+  function saveContent() {
+    fetch('/api/scan/'+scanId+'/content', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({x:C.x, y:C.y, w:C.w, h:C.h})
+    });
+  }
+  function saveSplit() {
+    fetch('/api/scan/'+scanId+'/split', {
+      method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body: 'x='+splitX
+    });
+  }
+
+  // Container mousedown — edge dragging
+  container.addEventListener('mousedown', function(e) {
+    if (e.target === splitEl) return;
+    var s = sc();
+    var cx = s.ox+C.x*s.sx, cy = s.oy+C.y*s.sy, cw = C.w*s.sx, ch = C.h*s.sy;
+    var mx = e.clientX-container.getBoundingClientRect().left;
+    var my = e.clientY-container.getBoundingClientRect().top;
+    var inH = my>=cy-E && my<=cy+ch+E, inW = mx>=cx-E && mx<=cx+cw+E;
+    var nearL = inH && Math.abs(mx-cx)<E;
+    var nearR = inH && Math.abs(mx-(cx+cw))<E;
+    var nearT = inW && Math.abs(my-cy)<E;
+    var nearB = inW && Math.abs(my-(cy+ch))<E;
+
+    if (nearT) drag='top'; else if (nearB) drag='bottom';
+    else if (nearL) drag='left'; else if (nearR) drag='right';
+    else return;
+
+    ds = { mx:e.clientX, my:e.clientY, C:{...C} };
+    e.preventDefault();
+  });
+
+  // Split line mousedown
+  splitEl.addEventListener('mousedown', function(e) {
+    splitDrag = true;
+    splitDS = { mx:e.clientX, x:splitX };
+    e.preventDefault();
+    e.stopPropagation();
+  });
+
+  // Replace global state
+  BF = { render: render, onmove: onmove, onup: onup };
+
+  // Render after layout — image may be cached but not yet laid out
+  function tryRender() {
+    var r = img.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      render();
+    } else {
+      requestAnimationFrame(tryRender);
+    }
+  }
+  if (img.complete) {
+    requestAnimationFrame(tryRender);
+  } else {
+    img.onload = function() { requestAnimationFrame(tryRender); };
+  }
+}
+</script>
+</body>
+</html>
